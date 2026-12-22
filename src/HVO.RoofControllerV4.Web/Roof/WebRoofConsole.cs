@@ -421,6 +421,7 @@ public sealed class WebRoofConsole : IDisposable
         NoteInput();
         WebSession session;
         CancellationToken closing;
+        RoofStatusResponse? statusBeforeRead;
         lock (_gate)
         {
             if (_disposed || _refreshing || _session is null)
@@ -431,6 +432,7 @@ public sealed class WebRoofConsole : IDisposable
             _refreshing = true;
             session = _session;
             closing = _closing.Token;
+            statusBeforeRead = _status;
         }
 
         try
@@ -438,7 +440,13 @@ public sealed class WebRoofConsole : IDisposable
             var status = await session.Client.Roof.GetStatusAsync(closing).ConfigureAwait(false);
             lock (_gate)
             {
-                ApplyLocked(status);
+                // Live updates can carry different Alpaca state at the same roof version. Keep any snapshot
+                // accepted while this read was in flight, since the REST response has no hub sequence.
+                if (ReferenceEquals(_status, statusBeforeRead))
+                {
+                    ApplyLocked(status);
+                }
+
                 AddNoticeLocked($"Read the status at {RoofStatusText.Time(status.SnapshotUtc)}.", WebRoofNoticeLevel.Info);
             }
         }

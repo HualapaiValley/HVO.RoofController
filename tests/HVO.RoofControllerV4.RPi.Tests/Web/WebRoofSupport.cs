@@ -84,8 +84,8 @@ internal sealed class WebRoofHarness : IDisposable
     /// </summary>
     public Func<HttpRequestMessage, Task>? HoldAnswer { get; set; }
 
-    /// <summary>Called with each request before the controller reads it (a setting changed just before, say).</summary>
-    public Action<HttpRequestMessage>? BeforeRequest { get; set; }
+    /// <summary>Awaited before the request reaches the controller, so a test can order concurrent requests.</summary>
+    public Func<HttpRequestMessage, CancellationToken, Task>? BeforeRequest { get; set; }
 
     public ILoggerFactory LoggerFactory { get; }
 
@@ -200,7 +200,11 @@ internal sealed class WebRoofHarness : IDisposable
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            harness.BeforeRequest?.Invoke(request);
+            if (harness.BeforeRequest is { } before)
+            {
+                await before(request, cancellationToken);
+            }
+
             var response = await base.SendAsync(request, cancellationToken);
             if (harness.HoldAnswer is { } hold)
             {
