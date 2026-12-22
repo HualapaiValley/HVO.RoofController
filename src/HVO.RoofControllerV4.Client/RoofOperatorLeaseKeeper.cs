@@ -42,6 +42,9 @@ public sealed class RoofOperatorLeaseKeeper : IAsyncDisposable
         get { lock (_gate) { return _state; } }
     }
 
+    /// <summary>True while a heartbeat or grant holds the send slot, including while its response is processed.</summary>
+    internal bool IsSending => _sending.CurrentCount == 0;
+
     /// <summary>True once the controller refused this credential the lease (it is not a person who may operate).</summary>
     public bool Refused
     {

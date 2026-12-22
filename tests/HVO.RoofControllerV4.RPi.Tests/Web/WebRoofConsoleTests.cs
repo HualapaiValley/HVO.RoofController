@@ -5,6 +5,7 @@ using HVO.RoofControllerV4.Common.Models;
 using HVO.RoofControllerV4.RPi.Logic;
 using HVO.RoofControllerV4.RPi.Tests.Client;
 using HVO.RoofControllerV4.RPi.Tests.Controllers;
+using HVO.RoofControllerV4.RPi.Tests.TestSupport;
 using HVO.RoofControllerV4.Web.Roof;
 using Microsoft.Extensions.Logging;
 
@@ -119,6 +120,99 @@ public sealed class WebRoofConsoleTests
         view.Status!.Status.Should().Be(RoofControllerStatus.Open);
         view.FeedLabel.Should().Be("live");
         view.Notices.Should().ContainSingle().Which.Text.Should().Be($"Read the status at {RoofStatusText.Time(harness.Current.SnapshotUtc)}.");
+    }
+
+    [TestMethod]
+    public async Task Refresh_AppliesANewerStoppedStatus_AfterAnInterveningLiveUpdate_AndDropsTheMotionLease()
+    {
+        using var harness = await WebRoofHarness.CreateAsync();
+        harness.OpensTheRoof();
+        await harness.StartLiveAsync();
+        await harness.Console.OpenAsync();
+        harness.Console.View.Status!.StatusVersion.Should().Be(12);
+        harness.Console.View.HoldsLease.Should().BeTrue();
+
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.BeforeRequest = (request, cancellationToken) =>
+        {
+            if (request.Method != HttpMethod.Get || request.RequestUri!.AbsolutePath.TrimStart('/') != RoofApiRoutes.Status)
+            {
+                return Task.CompletedTask;
+            }
+
+            readStarted.SetResult();
+            return releaseRead.Task.WaitAsync(cancellationToken);
+        };
+
+        var refresh = harness.Console.RefreshAsync();
+        RoofStatusResponse stopped;
+        try
+        {
+            await readStarted.Task.WaitAsync(TestProcessDefaults.WaitTimeout);
+            harness.Push(WebRoofHarness.Opening());
+            await harness.WaitForAsync(view => view.Status is { StatusVersion: 13, IsMoving: true }, "the moving live update");
+            harness.Console.View.HoldsLease.Should().BeTrue();
+            stopped = harness.Report(RoofServiceMock.Snapshot(RoofControllerStatus.Stopped));
+            stopped.StatusVersion.Should().Be(14);
+        }
+        finally
+        {
+            releaseRead.SetResult();
+            await refresh;
+        }
+
+        var view = harness.Console.View;
+        view.Status.Should().Match<RoofStatusResponse>(status => status.StatusVersion == 14 && status.Status == RoofControllerStatus.Stopped);
+        view.HoldsLease.Should().BeFalse();
+        view.Notices[0].Text.Should().Be($"Read the status at {RoofStatusText.Time(stopped.SnapshotUtc)}.");
+        await NoRenewalAsync(harness, 0);
+    }
+
+    [TestMethod]
+    public async Task Refresh_KeepsTheRestartedControllersStatus_WhenAnOlderInstanceAnswers()
+    {
+        const string beforeRestart = "controller-a";
+        const string afterRestart = "controller-b";
+        using var harness = await WebRoofHarness.CreateAsync(RoofControllerApiContract.ViewerRole);
+        harness.Push(RoofServiceMock.Snapshot() with { ControllerInstanceId = beforeRestart });
+        await harness.StartLiveAsync();
+        harness.Console.View.Status!.ControllerInstanceId.Should().Be(beforeRestart);
+
+        var oldStatus = harness.Report(RoofServiceMock.Snapshot(RoofControllerStatus.Opening) with { ControllerInstanceId = beforeRestart });
+        oldStatus = harness.Report(oldStatus with { Status = RoofControllerStatus.Open });
+        var responseHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.HoldAnswer = request =>
+        {
+            if (request.Method != HttpMethod.Get || request.RequestUri!.AbsolutePath.TrimStart('/') != RoofApiRoutes.Status)
+            {
+                return Task.CompletedTask;
+            }
+
+            responseHeld.SetResult();
+            return releaseResponse.Task;
+        };
+
+        var refresh = harness.Console.RefreshAsync();
+        try
+        {
+            await responseHeld.Task.WaitAsync(TestProcessDefaults.WaitTimeout);
+            // Model a restarted controller with a lower version than the pending REST response.
+            var restarted = RoofServiceMock.Snapshot() with { ControllerInstanceId = afterRestart, StatusVersion = oldStatus.StatusVersion - 1 };
+            harness.Roof.Raise(service => service.StatusChanged += null, new RoofStatusChangedEventArgs(restarted));
+            await harness.WaitForAsync(view => view.Status?.ControllerInstanceId == afterRestart, "the restarted controller's live status");
+        }
+        finally
+        {
+            releaseResponse.SetResult();
+            await refresh;
+        }
+
+        var view = harness.Console.View;
+        view.Status!.ControllerInstanceId.Should().Be(afterRestart);
+        view.Status.StatusVersion.Should().Be(oldStatus.StatusVersion - 1);
+        view.Notices.Should().ContainSingle().Which.Text.Should().Be("Kept the status already displayed.");
     }
 
     // ---- Who may do what ---------------------------------------------------------------------------------------------

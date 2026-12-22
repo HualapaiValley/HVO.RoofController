@@ -154,6 +154,36 @@ public sealed class WebOperatorLeaseTests
     }
 
     [TestMethod]
+    public async Task TheWebClock_SchedulesNoInputHeartbeats_BeforeAndAfterIdleLapse()
+    {
+        var idleLimit = TimeSpan.FromMinutes(1);
+        using var harness = await WebRoofHarness.CreateAsync(settings: CloseOnly(idleMinutes: 1), operatorLease: true);
+        var requests = harness.RecordLeaseRequests();
+        await harness.StartLiveAsync();
+        await harness.TakeTheLeaseAsync(requests);
+        var keeper = harness.Session!.OperatorLease!.Keeper!;
+        await ClientTestSupport.WaitUntilAsync(() => !keeper.IsSending, "the initial heartbeat to finish");
+
+        for (var elapsed = Step; elapsed <= idleLimit + Step; elapsed += Step)
+        {
+            var expectedRequests = Count(requests) + 1;
+            var held = elapsed < idleLimit;
+            harness.ServerClock.Advance(Step);
+            if (!held)
+            {
+                await ClientTestSupport.WaitUntilAsync(() => !harness.Alpaca().GetStatus().OperatorLease.Held, "the controller to lapse the idle lease");
+            }
+
+            harness.Clock.Advance(Step);
+            await ClientTestSupport.WaitUntilAsync(() => Count(requests) == expectedRequests && !keeper.IsSending, "the scheduled heartbeat to finish");
+            requests[^1].Should().Be("POST");
+            keeper.State.Should().NotBeNull();
+            keeper.State!.Held.Should().Be(held);
+            harness.Alpaca().GetStatus().OperatorLease.Held.Should().Be(held);
+        }
+    }
+
+    [TestMethod]
     public async Task AGrant_StepsThePersonAway_TheHeartbeatsGoOnWithoutInput_AndTheirNextClickTakesTheLeaseBack()
     {
         using var harness = await WebRoofHarness.CreateAsync(settings: CloseOnly(), operatorLease: true);
@@ -366,7 +396,8 @@ public sealed class WebOperatorLeaseTests
     {
         harness.ServerClock.Advance(Step);
         await lease.BeatAsync(requests);
-        lease.State?.IdleSecondsRemaining.Should().Be(left);
+        lease.State.Should().NotBeNull();
+        lease.State!.IdleSecondsRemaining.Should().Be(left);
     }
 
     private static WebRoofConsole Page(WebRoofHarness harness)

@@ -210,10 +210,10 @@ the person's role allows.
   anyone takes the operator lease, so it is never promised ([Open grants](alpaca.md#open-grants)).
   The click (or key) that sent the grant does not count, nor do the page's renders: the heartbeats go on without input
   and the lease stays released. The person's next click or key on any of their pages takes it back, and taking it back
-  drops the grant, as any person taking the lease does. If **Refresh** takes the lease back, the live status update
-  that drops the grant takes precedence over a Refresh response still on its way. Once the grant is gone (the command
-  that used it decided, or the grant lapsed, revoked or dropped), the next heartbeat takes the lease back by itself.
-  Another person's lease is untouched and still refuses.
+  drops the grant, as any person taking the lease does. If **Read status** takes the lease back, the live status
+  update that drops the grant takes precedence over a pending status read at the same roof version. Once the grant
+  is gone (the command that used it decided, or the grant lapsed, revoked or dropped), the next heartbeat takes the
+  lease back by itself. Another person's lease is untouched and still refuses.
 - A refusal of any of these, and what each did, is said under **Command feedback**.
 
 ### Health

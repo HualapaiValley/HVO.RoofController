@@ -440,14 +440,16 @@ public sealed class WebRoofConsole : IDisposable
             var status = await session.Client.Roof.GetStatusAsync(closing).ConfigureAwait(false);
             lock (_gate)
             {
-                // Live updates can carry different Alpaca state at the same roof version. Keep any snapshot
-                // accepted while this read was in flight, since the REST response has no hub sequence.
-                if (ReferenceEquals(_status, statusBeforeRead))
-                {
-                    ApplyLocked(status);
-                }
-
-                AddNoticeLocked($"Read the status at {RoofStatusText.Time(status.SnapshotUtc)}.", WebRoofNoticeLevel.Info);
+                // Live updates can carry different Alpaca state at the same roof version. If a status arrived during
+                // the read, compare versions only within the same controller instance and require a newer version.
+                var canApply = ReferenceEquals(_status, statusBeforeRead)
+                    || (_status is { } current
+                        && string.Equals(status.ControllerInstanceId, current.ControllerInstanceId, StringComparison.Ordinal)
+                        && status.StatusVersion > current.StatusVersion);
+                var notice = canApply && ApplyLocked(status)
+                    ? $"Read the status at {RoofStatusText.Time(status.SnapshotUtc)}."
+                    : "Kept the status already displayed.";
+                AddNoticeLocked(notice, WebRoofNoticeLevel.Info);
             }
         }
         catch (Exception error) when (!closing.IsCancellationRequested)
