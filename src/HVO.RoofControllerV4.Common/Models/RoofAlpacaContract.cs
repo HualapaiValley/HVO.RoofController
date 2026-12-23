@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace HVO.RoofControllerV4.Common.Models;
 
 /// <summary>
@@ -275,6 +277,11 @@ public sealed record RoofScopeLatency(string Scope, double? P95Milliseconds, dou
 /// <summary>The Alpaca command state as the status shows it (<see cref="RoofStatusResponse.Alpaca"/>).</summary>
 public sealed record RoofAlpacaStatus
 {
+    /// <summary>Orders Alpaca status captures within a controller instance, independently of the roof's status version.
+    /// Zero means the controller did not supply an ordering value.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long StateVersion { get; init; }
+
     public RoofAlpacaCommandMode Mode { get; init; }
 
     public RoofStopHoldState Hold { get; init; } = new();

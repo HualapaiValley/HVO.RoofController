@@ -440,26 +440,12 @@ public sealed class WebRoofConsole : IDisposable
             var status = await session.Client.Roof.GetStatusAsync(closing).ConfigureAwait(false);
             lock (_gate)
             {
-                // Live updates can carry different Alpaca state at the same roof version. If a status arrived during
-                // the read, compare versions only within the same controller instance and require a newer version.
                 var current = _status;
-                var uncontested = ReferenceEquals(current, statusBeforeRead);
-                var canApply = uncontested
-                    || (current is not null
-                        && string.Equals(status.ControllerInstanceId, current.ControllerInstanceId, StringComparison.Ordinal)
-                        && status.StatusVersion > current.StatusVersion);
-                var currentAlpaca = current?.Alpaca;
-                if (canApply && !uncontested && statusBeforeRead?.Alpaca is { } before && status.Alpaca is { } read
-                    && read.Grants.Any(grant => before.Grants.Any(original => original.Id == grant.Id)
-                        && currentAlpaca?.Grants.Any(displayed => displayed.Id == grant.Id) != true))
-                {
-                    // A newer roof version can carry Alpaca state sampled before the grant was dropped.
-                    status = status with { Alpaca = currentAlpaca };
-                }
-
-                var notice = canApply && ApplyLocked(status)
+                var notice = ApplyLocked(status, readOverlapped: !ReferenceEquals(current, statusBeforeRead))
                     ? $"Read the status at {RoofStatusText.Time(status.SnapshotUtc)}."
-                    : "Kept the status already displayed.";
+                    : ReferenceEquals(_status, current)
+                        ? "Kept the status already displayed."
+                        : "Updated Alpaca status and kept the roof status already displayed.";
                 AddNoticeLocked(notice, WebRoofNoticeLevel.Info);
             }
         }
@@ -1013,9 +999,33 @@ public sealed class WebRoofConsole : IDisposable
 
     private static bool IsOperator(string role) => role is WebRoles.Operator or WebRoles.Admin;
 
-    private bool ApplyLocked(RoofStatusResponse status)
+    // Returns true if the roof sample was applied. The Alpaca overlay has its own capture order.
+    private bool ApplyLocked(RoofStatusResponse status, bool readOverlapped = false)
     {
-        if (!RoofStatusRules.ShouldApply(_status, status))
+        var current = _status;
+        var applyRoof = RoofStatusRules.ShouldApply(current, status);
+        if (current is not null && string.Equals(status.ControllerInstanceId, current.ControllerInstanceId, StringComparison.Ordinal))
+        {
+            applyRoof &= !readOverlapped || status.StatusVersion > current.StatusVersion;
+            var currentAlpacaVersion = current.Alpaca?.StateVersion ?? 0;
+            var incomingAlpacaVersion = status.Alpaca?.StateVersion ?? 0;
+            if (!applyRoof)
+            {
+                if (incomingAlpacaVersion > currentAlpacaVersion)
+                {
+                    _status = current with { Alpaca = status.Alpaca };
+                }
+
+                return false;
+            }
+
+            // A legacy read carries no capture order. After an overlapping update, keep the overlay already shown.
+            if (incomingAlpacaVersion <= currentAlpacaVersion && (currentAlpacaVersion > 0 || readOverlapped))
+            {
+                status = status with { Alpaca = current.Alpaca };
+            }
+        }
+        else if (readOverlapped || !applyRoof)
         {
             return false;
         }

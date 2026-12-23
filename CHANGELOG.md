@@ -26,8 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- Web UI: after **Read status** retakes the operator lease, a pending status read no longer brings back a canceled
-  Alpaca Open or Close grant on the Roof page (#290).
+- Web UI: **Read status** orders Alpaca state separately from roof position and motion. A pending read no longer
+  restores a canceled Open or Close grant after the page shows that the operator lease was retaken (#290).
 - `hvo-roof --local alpaca ack ID` (also with `authMode: local` saved) requests native `read` authorization to match
   the controller's Viewer policy, so acknowledgment succeeds instead of returning HTTP 403 (exit 6). The client
   library's operator-lease release uses `read` for the same reason; taking or renewing the lease still requires

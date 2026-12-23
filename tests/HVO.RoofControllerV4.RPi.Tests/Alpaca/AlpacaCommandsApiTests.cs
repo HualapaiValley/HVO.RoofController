@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Asp.Versioning;
 using FluentAssertions;
+using HVO.RoofControllerV4.Client;
 using HVO.RoofControllerV4.Common.Models;
 using HVO.RoofControllerV4.RPi.Alpaca;
 using HVO.RoofControllerV4.RPi.Tests.Controllers;
@@ -88,6 +89,24 @@ public sealed class AlpacaCommandsApiTests
         var response = await client.PostAsync($"{Alpaca}/shutter/ticket?kind={kind}", null);
         response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
         return await ApiJson.ReadAsync<RoofAlpacaTicket>(response);
+    }
+
+    [TestMethod]
+    public async Task RoofStatus_OrdersAlpacaCapturesIndependently_AndReadsLegacyAlpacaJson()
+    {
+        var legacy = JsonSerializer.Deserialize<RoofAlpacaStatus>("""{"mode":"CloseOnly"}""", RoofClientJson.Options)!;
+        legacy.Mode.Should().Be(RoofAlpacaCommandMode.CloseOnly);
+        legacy.StateVersion.Should().Be(0);
+        JsonSerializer.Serialize(legacy, RoofClientJson.Options).Should().NotContain("stateVersion");
+
+        using var host = CreateHost();
+        using var viewer = host.CreateApiClient(TestApiKeys.Viewer);
+        var first = await ApiJson.ReadAsync<RoofStatusResponse>(await viewer.GetAsync("/api/v4.0/RoofControl/Status"));
+        var second = await ApiJson.ReadAsync<RoofStatusResponse>(await viewer.GetAsync("/api/v4.0/RoofControl/Status"));
+
+        second.StatusVersion.Should().Be(first.StatusVersion);
+        first.Alpaca!.StateVersion.Should().BePositive();
+        second.Alpaca!.StateVersion.Should().BeGreaterThan(first.Alpaca.StateVersion);
     }
 
     [TestMethod]

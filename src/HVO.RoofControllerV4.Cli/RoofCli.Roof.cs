@@ -40,8 +40,8 @@ public static partial class RoofCli
         }
 
         /// <summary>
-        /// A status as <c>status --watch --json</c> compares it: every field but the times that advance with each
-        /// snapshot and each read of the HAT.
+        /// A status as <c>status --watch --json</c> compares it: omit capture versions and the times that advance
+        /// with each snapshot and each read of the HAT.
         /// </summary>
         internal static string DescribeJsonState(RoofStatusResponse status) => System.Text.Json.JsonSerializer.Serialize(
             status with
@@ -50,6 +50,7 @@ public static partial class RoofCli
                 SnapshotUtc = default,
                 LastSuccessfulRelayReadUtc = null,
                 LastSuccessfulInputReadUtc = null,
+                Alpaca = status.Alpaca is { } alpaca ? alpaca with { StateVersion = 0 } : null,
                 // Each safety source's reading time advances with every read.
                 Safety = status.Safety is { } safety ? safety with { Sources = [.. safety.Sources.Select(source => source with { LastReadingUtc = null })] } : null
             },
