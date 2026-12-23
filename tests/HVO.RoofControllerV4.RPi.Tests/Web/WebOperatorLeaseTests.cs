@@ -2,6 +2,7 @@ using Bunit;
 using FluentAssertions;
 using HVO.RoofControllerV4.Client;
 using HVO.RoofControllerV4.Common.Models;
+using HVO.RoofControllerV4.RPi.Logic;
 using HVO.RoofControllerV4.RPi.Tests.Alpaca;
 using HVO.RoofControllerV4.RPi.Tests.Client;
 using HVO.RoofControllerV4.RPi.Tests.Controllers;
@@ -10,6 +11,7 @@ using HVO.RoofControllerV4.Web.Components.Pages;
 using HVO.RoofControllerV4.Web.Roof;
 using HVO.RoofControllerV4.Web.Sessions;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using static HVO.RoofControllerV4.RPi.Tests.Web.WebAlpacaSupport;
@@ -265,6 +267,60 @@ public sealed class WebOperatorLeaseTests
     }
 
     [TestMethod]
+    public async Task AHigherVersionRead_AppliesStoppedRoofWithoutRestoringTheGrant()
+    {
+        using var harness = await WebRoofHarness.CreateAsync(
+            settings: CloseOnly(), configureServices: services => services.AddHttpContextAccessor(), operatorLease: true);
+        harness.OpensTheRoof();
+        var requests = harness.RecordLeaseRequests();
+        var alert = harness.RaiseRefusedClose("scope-not-clear:Main");
+        await using var context = Context(harness);
+        var page = context.Render<Dashboard>();
+        await page.WaitForAssertionAsync(() => page.Find("[data-testid=alpaca-grant-ask]"));
+        await harness.TakeTheLeaseAsync(requests);
+        await harness.Console.OpenAsync();
+        harness.Console.AskAlpacaGrant(alert.Id);
+        await harness.Console.GrantAlpacaAsync();
+        await page.WaitForAssertionAsync(() => page.Find("[data-testid=alpaca-grant]"));
+
+        var beforeRead = harness.Console.View;
+        beforeRead.HoldsLease.Should().BeTrue();
+        beforeRead.Status!.IsMoving.Should().BeTrue();
+        beforeRead.Status.Alpaca!.OperatorLease.Held.Should().BeFalse();
+        var grant = beforeRead.Status.Alpaca.Grants.Should().ContainSingle().Subject;
+        grant.Id.Should().NotBeEmpty();
+
+        // The hub still has the moving roof sample when it reports the lease reclaim. The forced status read
+        // has the newer stopped sample, but the controller adds the grant to that response before the reclaim.
+        var stopped = RoofServiceMock.Snapshot(RoofControllerStatus.Stopped) with
+        {
+            ControllerInstanceId = beforeRead.Status.ControllerInstanceId,
+            StatusVersion = beforeRead.Status.StatusVersion + 1
+        };
+        var httpContext = harness.Host.Services.GetRequiredService<IHttpContextAccessor>();
+        harness.Roof.Setup(service => service.GetCurrentStatusSnapshot()).Returns(() =>
+            httpContext.HttpContext?.Request.Path == "/" + RoofApiRoutes.Status ? stopped : harness.Current);
+
+        await RefreshAcrossLeaseReclaimAsync(harness, page);
+
+        var view = harness.Console.View;
+        view.Status!.StatusVersion.Should().Be(stopped.StatusVersion);
+        view.Status.Status.Should().Be(RoofControllerStatus.Stopped);
+        view.HoldsLease.Should().BeFalse();
+        view.Status.Alpaca!.OperatorLease.Held.Should().BeTrue();
+        view.Status.Alpaca.Grants.Should().BeEmpty();
+        await page.WaitForAssertionAsync(() =>
+        {
+            page.FindAll("[data-testid=alpaca-grant]").Should().BeEmpty();
+            Text(page.Find("[data-testid=alpaca-lease]")).Should().Be(RoofAlpacaText.DescribeLease(view.Status.Alpaca.OperatorLease));
+        });
+
+        harness.Clock.Advance(TimeSpan.FromSeconds(2));
+        await Task.Delay(200);
+        harness.Calls(nameof(IRoofControllerServiceV4.RenewLease)).Should().Be(0);
+    }
+
+    [TestMethod]
     public async Task WithAnotherPersonsOpenGrantInForce_TheSteppedAwayNotice_PromisesOnlyThisPersonsOwnClose()
     {
         using var harness = await WebRoofHarness.CreateAsync(settings: AlpacaOpenUiSupport.OpenAndClose(), operatorLease: true);
@@ -379,7 +435,11 @@ public sealed class WebOperatorLeaseTests
         try
         {
             await statusCaptured.Task.WaitAsync(TestSupport.TestProcessDefaults.WaitTimeout);
-            await page.WaitForAssertionAsync(() => page.FindAll("[data-testid=alpaca-grant]").Should().BeEmpty());
+            await page.WaitForAssertionAsync(() =>
+            {
+                harness.Console.View.Status!.Alpaca!.OperatorLease.Held.Should().BeTrue();
+                page.FindAll("[data-testid=alpaca-grant]").Should().BeEmpty();
+            });
         }
         finally
         {

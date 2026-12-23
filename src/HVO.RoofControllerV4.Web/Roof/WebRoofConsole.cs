@@ -442,10 +442,21 @@ public sealed class WebRoofConsole : IDisposable
             {
                 // Live updates can carry different Alpaca state at the same roof version. If a status arrived during
                 // the read, compare versions only within the same controller instance and require a newer version.
-                var canApply = ReferenceEquals(_status, statusBeforeRead)
-                    || (_status is { } current
+                var current = _status;
+                var uncontested = ReferenceEquals(current, statusBeforeRead);
+                var canApply = uncontested
+                    || (current is not null
                         && string.Equals(status.ControllerInstanceId, current.ControllerInstanceId, StringComparison.Ordinal)
                         && status.StatusVersion > current.StatusVersion);
+                var currentAlpaca = current?.Alpaca;
+                if (canApply && !uncontested && statusBeforeRead?.Alpaca is { } before && status.Alpaca is { } read
+                    && read.Grants.Any(grant => before.Grants.Any(original => original.Id == grant.Id)
+                        && currentAlpaca?.Grants.Any(displayed => displayed.Id == grant.Id) != true))
+                {
+                    // A newer roof version can carry Alpaca state sampled before the grant was dropped.
+                    status = status with { Alpaca = currentAlpaca };
+                }
+
                 var notice = canApply && ApplyLocked(status)
                     ? $"Read the status at {RoofStatusText.Time(status.SnapshotUtc)}."
                     : "Kept the status already displayed.";
