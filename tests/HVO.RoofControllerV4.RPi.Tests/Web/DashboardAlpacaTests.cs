@@ -413,7 +413,11 @@ public sealed class DashboardAlpacaTests
         await harness.StartLiveAsync();
         await harness.WaitForAsync(view => view.Alpaca?.Alerts.Count == 1, "the alert");
         harness.Console.View.Alpaca!.Alerts[0].GrantUnavailable.Should().BeNull("the status does not say Block yet");
-        harness.BeforeRequest = request => AlpacaOpenUiSupport.BlockBeforeTheGrant(harness.Host.Services, request);
+        harness.BeforeRequest = (request, _) =>
+        {
+            AlpacaOpenUiSupport.BlockBeforeTheGrant(harness.Host.Services, request);
+            return Task.CompletedTask;
+        };
 
         harness.Console.AskAlpacaGrant(alert.Id);
         await harness.Console.GrantAlpacaAsync();

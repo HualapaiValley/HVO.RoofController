@@ -210,9 +210,12 @@ the person's role allows.
   anyone takes the operator lease, so it is never promised ([Open grants](alpaca.md#open-grants)).
   The click (or key) that sent the grant does not count, nor do the page's renders: the heartbeats go on without input
   and the lease stays released. The person's next click or key on any of their pages takes it back, and taking it back
-  drops the grant, as any person taking the lease does. Once the grant is gone (the command that used it decided, or
-  the grant lapsed, revoked or dropped), the next heartbeat takes the lease back by itself. Another person's lease is
-  untouched and still refuses.
+  drops the grant, as any person taking the lease does. **Read status** can update the roof's position or motion
+  independently of the Alpaca lease, Stop hold and grants. The page uses the controller's newest Alpaca capture, so
+  a pending read cannot bring back a grant that the page has already seen canceled. With older controllers that
+  do not supply an Alpaca capture version, the page keeps the Alpaca state from an intervening update. Once the
+  grant is gone (the command that used it decided, or the grant lapsed, revoked or dropped), the next heartbeat
+  takes the lease back by itself. Another person's lease is untouched and still refuses.
 - A refusal of any of these, and what each did, is said under **Command feedback**.
 
 ### Health

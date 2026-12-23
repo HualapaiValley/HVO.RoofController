@@ -2,6 +2,8 @@ using Bunit;
 using FluentAssertions;
 using HVO.RoofControllerV4.Client;
 using HVO.RoofControllerV4.Common.Models;
+using HVO.RoofControllerV4.RPi.Hubs;
+using HVO.RoofControllerV4.RPi.Logic;
 using HVO.RoofControllerV4.RPi.Tests.Alpaca;
 using HVO.RoofControllerV4.RPi.Tests.Client;
 using HVO.RoofControllerV4.RPi.Tests.Controllers;
@@ -10,6 +12,7 @@ using HVO.RoofControllerV4.Web.Components.Pages;
 using HVO.RoofControllerV4.Web.Roof;
 using HVO.RoofControllerV4.Web.Sessions;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using static HVO.RoofControllerV4.RPi.Tests.Web.WebAlpacaSupport;
@@ -126,20 +129,19 @@ public sealed class WebOperatorLeaseTests
         await harness.TakeTheLeaseAsync(requests);
         var lease = harness.Session!.OperatorLease!;
 
-        // Both clocks move together; the controller's heartbeats count down its idle limit, which the person never resets.
+        // The controller's heartbeats count down its idle limit, which the person never resets.
         for (var elapsed = Step; elapsed < TimeSpan.FromMinutes(1); elapsed += Step)
         {
-            await StepAsync(harness, lease, (TimeSpan.FromMinutes(1) - elapsed).TotalSeconds);
+            await StepAsync(harness, lease, requests, (TimeSpan.FromMinutes(1) - elapsed).TotalSeconds);
         }
 
         harness.ServerClock.Advance(Step);
         await ClientTestSupport.WaitUntilAsync(() => !harness.Alpaca().GetStatus().OperatorLease.Held, "the controller to lapse it");
         for (var beat = 0; beat < 2; beat++)
         {
-            var sent = Count(requests);
             harness.ServerClock.Advance(Step);
-            harness.Clock.Advance(Step);
-            await ClientTestSupport.WaitUntilAsync(() => Count(requests) == sent + 1 && lease.State is { Held: false }, "a heartbeat after the lapse");
+            await lease.BeatAsync(requests);
+            lease.State!.Held.Should().BeFalse("a heartbeat after the lapse carries no input");
         }
 
         requests.TakeLast(2).Should().Equal(["POST", "POST"], "the heartbeats go on, without input");
@@ -152,6 +154,36 @@ public sealed class WebOperatorLeaseTests
         await ClientTestSupport.WaitUntilAsync(() => harness.Alpaca().GetStatus().OperatorLease.Held && Count(requests) == before + 1, "the person's input to take it back at once");
         requests[^1].Should().Be("POST input");
         await harness.WaitForAsync(view => view.AlpacaLeaseNotice != RoofAlpacaText.MayNowMove, "the page to stop saying so");
+    }
+
+    [TestMethod]
+    public async Task TheWebClock_SchedulesNoInputHeartbeats_BeforeAndAfterIdleLapse()
+    {
+        var idleLimit = TimeSpan.FromMinutes(1);
+        using var harness = await WebRoofHarness.CreateAsync(settings: CloseOnly(idleMinutes: 1), operatorLease: true);
+        var requests = harness.RecordLeaseRequests();
+        await harness.StartLiveAsync();
+        await harness.TakeTheLeaseAsync(requests);
+        var keeper = harness.Session!.OperatorLease!.Keeper!;
+        await ClientTestSupport.WaitUntilAsync(() => !keeper.IsSending, "the initial heartbeat to finish");
+
+        for (var elapsed = Step; elapsed <= idleLimit + Step; elapsed += Step)
+        {
+            var expectedRequests = Count(requests) + 1;
+            var held = elapsed < idleLimit;
+            harness.ServerClock.Advance(Step);
+            if (!held)
+            {
+                await ClientTestSupport.WaitUntilAsync(() => !harness.Alpaca().GetStatus().OperatorLease.Held, "the controller to lapse the idle lease");
+            }
+
+            harness.Clock.Advance(Step);
+            await ClientTestSupport.WaitUntilAsync(() => Count(requests) == expectedRequests && !keeper.IsSending, "the scheduled heartbeat to finish");
+            requests[^1].Should().Be("POST");
+            keeper.State.Should().NotBeNull();
+            keeper.State!.Held.Should().Be(held);
+            harness.Alpaca().GetStatus().OperatorLease.Held.Should().Be(held);
+        }
     }
 
     [TestMethod]
@@ -189,7 +221,7 @@ public sealed class WebOperatorLeaseTests
         harness.Alpaca().GetStatus().OperatorLease.Held.Should().BeFalse();
         harness.Alpaca().Grants().Should().ContainSingle("the grant waits for an Alpaca Close");
 
-        page.Click("[data-testid=refresh]");
+        await RefreshAcrossLeaseReclaimAsync(harness, page);
 
         await ClientTestSupport.WaitUntilAsync(() => harness.Alpaca().GetStatus().OperatorLease.Held && Count(requests) == 4, "the next click to take the lease back");
         requests[^1].Should().Be("POST input");
@@ -228,11 +260,146 @@ public sealed class WebOperatorLeaseTests
             Text(page.Find("[data-testid=alpaca-lease-notice]")).Should().Be(stepped);
         });
 
-        page.Click("[data-testid=refresh]");
+        await RefreshAcrossLeaseReclaimAsync(harness, page);
 
         await ClientTestSupport.WaitUntilAsync(() => harness.Alpaca().GetStatus().OperatorLease.Held, "the next click to take the lease back");
         harness.Alpaca().Grants().Should().BeEmpty("taking the lease back drops the grant");
         await page.WaitForAssertionAsync(() => page.FindAll("[data-testid=alpaca-lease-notice], [data-testid=alpaca-grant]").Should().BeEmpty());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task AHigherVersionRead_AppliesStoppedRoofWithoutRestoringTheGrant(bool grantArrivesDuringRead)
+    {
+        var grantDelivery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var harness = await WebRoofHarness.CreateAsync(settings: CloseOnly(), configureServices: services =>
+        {
+            services.AddHttpContextAccessor();
+            services.AddSingleton<IRoofStatusSender>(provider => new GrantGateStatusSender(
+                ActivatorUtilities.CreateInstance<HubRoofStatusSender>(provider), grantDelivery.Task));
+        }, operatorLease: true);
+        if (!grantArrivesDuringRead)
+        {
+            grantDelivery.SetResult();
+        }
+        harness.OpensTheRoof();
+        var requests = harness.RecordLeaseRequests();
+        var alert = harness.RaiseRefusedClose("scope-not-clear:Main");
+        await using var context = Context(harness);
+        var page = context.Render<Dashboard>();
+        await page.WaitForAssertionAsync(() => page.Find("[data-testid=alpaca-grant-ask]"));
+        await harness.TakeTheLeaseAsync(requests);
+        await harness.Console.OpenAsync();
+        harness.Console.AskAlpacaGrant(alert.Id);
+        await harness.Console.GrantAlpacaAsync();
+        harness.Session!.OperatorLease!.SteppedAway.Should().BeTrue();
+        var grant = harness.Alpaca().Grants().Should().ContainSingle().Subject;
+        if (grantArrivesDuringRead)
+        {
+            harness.Console.View.Status!.Alpaca!.Grants.Should().BeEmpty("the grant has been confirmed, but the hub has not delivered it");
+        }
+        else
+        {
+            await page.WaitForAssertionAsync(() => page.Find("[data-testid=alpaca-grant]"));
+        }
+
+        var beforeRead = harness.Console.View;
+        beforeRead.HoldsLease.Should().BeTrue();
+        beforeRead.Status!.IsMoving.Should().BeTrue();
+
+        // The hub still has the moving roof sample when it reports the lease reclaim. The forced status read
+        // has the newer stopped sample, but the controller adds the grant to that response before the reclaim.
+        var stopped = RoofServiceMock.Snapshot(RoofControllerStatus.Stopped) with
+        {
+            ControllerInstanceId = beforeRead.Status.ControllerInstanceId,
+            StatusVersion = beforeRead.Status.StatusVersion + 1
+        };
+        var httpContext = harness.Host.Services.GetRequiredService<IHttpContextAccessor>();
+        harness.Roof.Setup(service => service.GetCurrentStatusSnapshot()).Returns(() =>
+            httpContext.HttpContext?.Request.Path == "/" + RoofApiRoutes.Status ? stopped : harness.Current);
+
+        await RefreshAcrossLeaseReclaimAsync(harness, page, beforeRead: grantArrivesDuringRead ? async () =>
+        {
+            grantDelivery.SetResult();
+            await page.WaitForAssertionAsync(() =>
+            {
+                harness.Console.View.Status!.Alpaca!.Grants.Should().ContainSingle().Which.Id.Should().Be(grant.Id);
+                page.Find("[data-testid=alpaca-grant]");
+            });
+        } : null);
+
+        var view = harness.Console.View;
+        view.Status!.StatusVersion.Should().Be(stopped.StatusVersion);
+        view.Status.Status.Should().Be(RoofControllerStatus.Stopped);
+        view.HoldsLease.Should().BeFalse();
+        view.Status.Alpaca!.OperatorLease.Held.Should().BeTrue();
+        view.Status.Alpaca.Grants.Should().BeEmpty();
+        await page.WaitForAssertionAsync(() =>
+        {
+            page.FindAll("[data-testid=alpaca-grant]").Should().BeEmpty();
+            Text(page.Find("[data-testid=alpaca-lease]")).Should().Be(RoofAlpacaText.DescribeLease(view.Status.Alpaca.OperatorLease));
+        });
+
+        harness.Clock.Advance(TimeSpan.FromSeconds(2));
+        await Task.Delay(200);
+        harness.Calls(nameof(IRoofControllerServiceV4.RenewLease)).Should().Be(0);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ARead_ShowsAGrantCreatedAfterTheInterveningLiveUpdate(bool newerRoof)
+    {
+        var grantDelivery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var harness = await WebRoofHarness.CreateAsync(RoofControllerApiContract.ViewerRole, settings: CloseOnly(),
+            configureServices: services => services.AddSingleton<IRoofStatusSender>(provider => new GrantGateStatusSender(
+                ActivatorUtilities.CreateInstance<HubRoofStatusSender>(provider), grantDelivery.Task)));
+        await using var context = Context(harness);
+        var page = context.Render<Dashboard>();
+        await page.WaitForAssertionAsync(() => page.Find("[data-testid=alpaca-mode]"));
+
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.BeforeRequest = (request, cancellationToken) =>
+        {
+            if (request.Method != HttpMethod.Get || request.RequestUri!.AbsolutePath.TrimStart('/') != RoofApiRoutes.Status)
+            {
+                return Task.CompletedTask;
+            }
+
+            readStarted.SetResult();
+            return releaseRead.Task.WaitAsync(cancellationToken);
+        };
+
+        var pending = page.Find("[data-testid=refresh]").ClickAsync();
+        RoofOverrideGrant grant;
+        RoofStatusResponse expectedRoof;
+        try
+        {
+            await readStarted.Task.WaitAsync(TestSupport.TestProcessDefaults.WaitTimeout);
+            harness.Push(WebRoofHarness.Opening());
+            await harness.WaitForAsync(view => view.Status?.IsMoving == true, "the intervening moving status");
+
+            await RoofClientApiTests.AddUserAsync(harness.Host, "ada", RoofControllerApiContract.OperatorRole);
+            using var other = ClientTestSupport.CreateClient(harness.Host);
+            other.Credential = await other.Auth.SignInAsync("ada", Security.TestSecrets.Password);
+            grant = await other.Alpaca.GrantAsync(RoofAlpacaCommandKind.Close, ["scope-not-clear:Main"]);
+            expectedRoof = newerRoof ? harness.Report(RoofServiceMock.Snapshot(RoofControllerStatus.Stopped)) : harness.Current;
+            harness.Console.View.Status!.Alpaca!.Grants.Should().BeEmpty();
+        }
+        finally
+        {
+            releaseRead.SetResult();
+            await pending;
+        }
+
+        var view = harness.Console.View;
+        view.Status!.StatusVersion.Should().Be(expectedRoof.StatusVersion);
+        view.Status.Status.Should().Be(expectedRoof.Status);
+        view.Status.Alpaca!.Grants.Should().ContainSingle().Which.Id.Should().Be(grant.Id);
+        await page.WaitForAssertionAsync(() => Text(page.Find("[data-testid=alpaca-grant] span"))
+            .Should().Be(RoofAlpacaText.DescribeGrant(view.Status.Alpaca.Grants[0])));
     }
 
     [TestMethod]
@@ -282,13 +449,13 @@ public sealed class WebOperatorLeaseTests
 
         for (var elapsed = Step; elapsed <= TimeSpan.FromSeconds(50); elapsed += Step)
         {
-            await StepAsync(harness, lease, (TimeSpan.FromMinutes(2) - elapsed).TotalSeconds);
+            await StepAsync(harness, lease, requests, (TimeSpan.FromMinutes(2) - elapsed).TotalSeconds);
         }
 
         harness.Console.View.AlpacaLeaseNotice.Should().BeNull("70 s are left");
         banner.FindAll("[data-testid=alpaca-lease-banner]").Should().BeEmpty();
 
-        await StepAsync(harness, lease, 60);
+        await StepAsync(harness, lease, requests, 60);
 
         var warning = "Your operator lease lapses in 60 s without input; then Alpaca may move the roof. Touch anything to keep it.";
         harness.Console.View.AlpacaLeaseNotice.Should().Be(warning);
@@ -324,13 +491,79 @@ public sealed class WebOperatorLeaseTests
         requests.Should().Equal("POST input", "POST", "POST input", "POST", "POST input");
     }
 
-    // One heartbeat interval on both clocks: the controller's first, then the page's, whose heartbeat answers with
-    // what is left of the idle limit.
-    private static async Task StepAsync(WebRoofHarness harness, WebOperatorLease lease, double left)
+    private static async Task RefreshAcrossLeaseReclaimAsync(WebRoofHarness harness, IRenderedComponent<Dashboard> page, Func<Task>? beforeRead = null)
+    {
+        if (beforeRead is null)
+        {
+            await page.WaitForAssertionAsync(() => page.Find("[data-testid=alpaca-grant]"));
+        }
+
+        var statusCaptured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStatus = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var record = harness.HoldAnswer!;
+        harness.BeforeRequest = (request, cancellationToken) =>
+        {
+            var path = request.RequestUri!.AbsolutePath.TrimStart('/');
+            if (request.Method == HttpMethod.Post && path == RoofApiRoutes.AlpacaLease)
+            {
+                return statusCaptured.Task.WaitAsync(cancellationToken);
+            }
+
+            return request.Method == HttpMethod.Get && path == RoofApiRoutes.Status && beforeRead is not null
+                ? beforeRead()
+                : Task.CompletedTask;
+        };
+        harness.HoldAnswer = async request =>
+        {
+            await record(request);
+            if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath.TrimStart('/') == RoofApiRoutes.Status)
+            {
+                // The GET has sampled the active grant. Let the POST retake the lease before returning that snapshot.
+                statusCaptured.SetResult();
+                await releaseStatus.Task;
+            }
+        };
+
+        var refresh = page.Find("[data-testid=refresh]").ClickAsync();
+        try
+        {
+            await statusCaptured.Task.WaitAsync(TestSupport.TestProcessDefaults.WaitTimeout);
+            await page.WaitForAssertionAsync(() =>
+            {
+                harness.Console.View.Status!.Alpaca!.OperatorLease.Held.Should().BeTrue();
+                page.FindAll("[data-testid=alpaca-grant]").Should().BeEmpty();
+            });
+        }
+        finally
+        {
+            statusCaptured.TrySetCanceled();
+            releaseStatus.SetResult();
+            await refresh;
+        }
+
+        harness.Console.View.Status!.Alpaca!.Grants.Should().BeEmpty("the older Refresh response cannot restore the grant");
+    }
+
+    // Await the heartbeat leaving the keeper's send slot before advancing another interval or sending the person's input.
+    private static async Task StepAsync(WebRoofHarness harness, WebOperatorLease lease, List<string> requests, double left)
     {
         harness.ServerClock.Advance(Step);
-        harness.Clock.Advance(Step);
-        await ClientTestSupport.WaitUntilAsync(() => lease.State?.IdleSecondsRemaining == left, $"the heartbeat with {left} s left");
+        await lease.BeatAsync(requests);
+        lease.State.Should().NotBeNull();
+        lease.State!.IdleSecondsRemaining.Should().Be(left);
+    }
+
+    private sealed class GrantGateStatusSender(IRoofStatusSender inner, Task grantDelivery) : IRoofStatusSender
+    {
+        public async Task SendAsync(string connectionId, RoofStatusHubMessage message, CancellationToken cancellationToken)
+        {
+            if (message.Status.Alpaca is { Grants.Count: > 0 })
+            {
+                await grantDelivery.WaitAsync(cancellationToken);
+            }
+
+            await inner.SendAsync(connectionId, message, cancellationToken);
+        }
     }
 
     private static WebRoofConsole Page(WebRoofHarness harness)

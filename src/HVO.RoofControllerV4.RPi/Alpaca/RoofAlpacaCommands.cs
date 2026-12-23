@@ -105,6 +105,7 @@ public sealed partial class RoofAlpacaCommands : IHostedService, IDisposable
 
     private readonly Dictionary<RoofAlpacaCommandKind, GrantEntry> _grants = [];
     private readonly List<RoofAlpacaAlert> _alerts = [];
+    private long _statusSequence;
     private long _alertSequence;
     private long _lastAlertNotice;
 
@@ -221,12 +222,12 @@ public sealed partial class RoofAlpacaCommands : IHostedService, IDisposable
     /// <summary>The Alpaca command state as the status shows it.</summary>
     public RoofAlpacaStatus GetStatus()
     {
-        var options = _options.CurrentValue;
         var latencies = _safety.BlockingScopeLatencies();
         var blocking = ConfiguredBlockingScopes();
-        var now = _time.GetTimestamp();
         lock (_gate)
         {
+            var now = _time.GetTimestamp();
+            var options = _options.CurrentValue;
             var warnings = new List<string>();
             if (_mode != RoofAlpacaCommandMode.Off)
             {
@@ -252,6 +253,8 @@ public sealed partial class RoofAlpacaCommands : IHostedService, IDisposable
 
             return new RoofAlpacaStatus
             {
+                // Stamp the capture inside the state lock. This also orders changes computed on read, such as expiry.
+                StateVersion = ++_statusSequence,
                 Mode = _mode,
                 Hold = _hold,
                 OperatorLease = LeaseState_NoLock(now),

@@ -421,6 +421,7 @@ public sealed class WebRoofConsole : IDisposable
         NoteInput();
         WebSession session;
         CancellationToken closing;
+        RoofStatusResponse? statusBeforeRead;
         lock (_gate)
         {
             if (_disposed || _refreshing || _session is null)
@@ -431,6 +432,7 @@ public sealed class WebRoofConsole : IDisposable
             _refreshing = true;
             session = _session;
             closing = _closing.Token;
+            statusBeforeRead = _status;
         }
 
         try
@@ -438,8 +440,13 @@ public sealed class WebRoofConsole : IDisposable
             var status = await session.Client.Roof.GetStatusAsync(closing).ConfigureAwait(false);
             lock (_gate)
             {
-                ApplyLocked(status);
-                AddNoticeLocked($"Read the status at {RoofStatusText.Time(status.SnapshotUtc)}.", WebRoofNoticeLevel.Info);
+                var current = _status;
+                var notice = ApplyLocked(status, readOverlapped: !ReferenceEquals(current, statusBeforeRead))
+                    ? $"Read the status at {RoofStatusText.Time(status.SnapshotUtc)}."
+                    : ReferenceEquals(_status, current)
+                        ? "Kept the status already displayed."
+                        : "Updated Alpaca status and kept the roof status already displayed.";
+                AddNoticeLocked(notice, WebRoofNoticeLevel.Info);
             }
         }
         catch (Exception error) when (!closing.IsCancellationRequested)
@@ -992,9 +999,33 @@ public sealed class WebRoofConsole : IDisposable
 
     private static bool IsOperator(string role) => role is WebRoles.Operator or WebRoles.Admin;
 
-    private bool ApplyLocked(RoofStatusResponse status)
+    // Returns true if the roof sample was applied. The Alpaca overlay has its own capture order.
+    private bool ApplyLocked(RoofStatusResponse status, bool readOverlapped = false)
     {
-        if (!RoofStatusRules.ShouldApply(_status, status))
+        var current = _status;
+        var applyRoof = RoofStatusRules.ShouldApply(current, status);
+        if (current is not null && string.Equals(status.ControllerInstanceId, current.ControllerInstanceId, StringComparison.Ordinal))
+        {
+            applyRoof &= !readOverlapped || status.StatusVersion > current.StatusVersion;
+            var currentAlpacaVersion = current.Alpaca?.StateVersion ?? 0;
+            var incomingAlpacaVersion = status.Alpaca?.StateVersion ?? 0;
+            if (!applyRoof)
+            {
+                if (incomingAlpacaVersion > currentAlpacaVersion)
+                {
+                    _status = current with { Alpaca = status.Alpaca };
+                }
+
+                return false;
+            }
+
+            // A legacy read carries no capture order. After an overlapping update, keep the overlay already shown.
+            if (incomingAlpacaVersion <= currentAlpacaVersion && (currentAlpacaVersion > 0 || readOverlapped))
+            {
+                status = status with { Alpaca = current.Alpaca };
+            }
+        }
+        else if (readOverlapped || !applyRoof)
         {
             return false;
         }
